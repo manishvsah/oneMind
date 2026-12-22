@@ -1,0 +1,7 @@
+.DS_Store
+.venv/
+docs/oneMind_Project_Guide.pdf
+**/node_modules/
+**/__pycache__/
+*.py[cod]
+onemind/*.db
