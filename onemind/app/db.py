@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS rag_queries(id INTEGER PRIMARY KEY, rag_space_id INTE
 CREATE TABLE IF NOT EXISTS eval_runs(id INTEGER PRIMARY KEY, prompt TEXT NOT NULL, reference TEXT NOT NULL, judge_model TEXT NOT NULL, evaluation_type TEXT NOT NULL DEFAULT 'chat', rag_space_id INTEGER, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS eval_results(id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, model TEXT NOT NULL, answer TEXT NOT NULL, score REAL, correctness REAL, relevance REAL, completeness REAL, instruction_following REAL, groundedness REAL, sources TEXT NOT NULL DEFAULT '[]', reasoning TEXT NOT NULL, error TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS eval_results_run ON eval_results(run_id, id);
+CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 class Database:
@@ -33,12 +34,18 @@ class Database:
             for name, declaration in columns.items():
                 if name not in existing:
                     con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
-        now = time.time()
-        con.execute("INSERT OR IGNORE INTO rag_spaces(name,created,updated) VALUES(?,?,?)",
-                    ("General Knowledge", now, now))
-        default_space = con.execute("SELECT id FROM rag_spaces WHERE name=?", ("General Knowledge",)).fetchone()[0]
-        con.execute("UPDATE rag_documents SET rag_space_id=? WHERE rag_space_id IS NULL", (default_space,))
-        con.execute("UPDATE rag_queries SET rag_space_id=? WHERE rag_space_id IS NULL", (default_space,))
+        seeded = con.execute("SELECT value FROM app_meta WHERE key='rag_spaces_seeded'").fetchone()
+        if not seeded:
+            spaces = con.execute("SELECT id FROM rag_spaces ORDER BY id").fetchall()
+            if not spaces:
+                now = time.time()
+                con.execute("INSERT INTO rag_spaces(name,created,updated) VALUES(?,?,?)",
+                            ("General Knowledge", now, now))
+                spaces = con.execute("SELECT id FROM rag_spaces ORDER BY id").fetchall()
+            default_space = spaces[0][0]
+            con.execute("UPDATE rag_documents SET rag_space_id=? WHERE rag_space_id IS NULL", (default_space,))
+            con.execute("UPDATE rag_queries SET rag_space_id=? WHERE rag_space_id IS NULL", (default_space,))
+            con.execute("INSERT INTO app_meta(key,value) VALUES('rag_spaces_seeded','1')")
         con.commit()
         con.close()
 
@@ -116,6 +123,20 @@ class RagRepo:
     def delete_document(self, space_id, document_id):
         self.db.run("DELETE FROM rag_chunks WHERE document_id=? AND document_id IN (SELECT id FROM rag_documents WHERE rag_space_id=?)", (document_id, space_id))
         self.db.run("DELETE FROM rag_documents WHERE id=? AND rag_space_id=?", (document_id, space_id))
+    def delete_space(self, space_id):
+        con = sqlite3.connect(self.db.path, timeout=30)
+        try:
+            with con:
+                exists = con.execute("SELECT 1 FROM rag_spaces WHERE id=?", (space_id,)).fetchone()
+                if not exists: raise LookupError("RAG workspace not found")
+                con.execute("DELETE FROM eval_results WHERE run_id IN (SELECT id FROM eval_runs WHERE rag_space_id=?)", (space_id,))
+                con.execute("DELETE FROM eval_runs WHERE rag_space_id=?", (space_id,))
+                con.execute("DELETE FROM rag_queries WHERE rag_space_id=?", (space_id,))
+                con.execute("DELETE FROM rag_chunks WHERE document_id IN (SELECT id FROM rag_documents WHERE rag_space_id=?)", (space_id,))
+                con.execute("DELETE FROM rag_documents WHERE rag_space_id=?", (space_id,))
+                con.execute("DELETE FROM rag_spaces WHERE id=?", (space_id,))
+        finally:
+            con.close()
     def save_query(self, space_id, question, model, answer, sources, ms):
         return self.db.run("INSERT INTO rag_queries(rag_space_id,question,model,answer,sources,ms,created) VALUES(?,?,?,?,?,?,?)",
                            (space_id, question, model, answer, sources, ms, time.time()))

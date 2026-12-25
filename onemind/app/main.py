@@ -163,6 +163,11 @@ def update_rag_space(space_id: int, config: RagSpaceConfig):
         raise HTTPException(409, "A RAG workspace with that name already exists") from e
     return rag_repo.space(space_id)
 
+@app.delete("/api/rag/spaces/{space_id}")
+def delete_rag_space(space_id: int):
+    rag_repo.delete_space(space_id)
+    return {"ok": True}
+
 def save_rag_document(space_id, title, filename, pages):
     try:
         return rag_service.add_document(space_id, title, filename, pages)

@@ -138,6 +138,26 @@ export default function RagWorkspace({ models, status }) {
     finally { setBusy(''); }
   }
 
+  async function deleteSpace() {
+    if (!activeSpace || busy) return;
+    const confirmed = window.confirm(
+      `Delete "${activeSpace.name}" permanently? This also deletes its documents, indexed passages, question history, and RAG evaluation results.`,
+    );
+    if (!confirmed) return;
+    setBusy('delete-space'); setError('');
+    try {
+      await request(`/api/rag/spaces/${spaceId}`, { method: 'DELETE' });
+      const remaining = spaces.filter((space) => space.id !== spaceId);
+      setSpaces(remaining); setAnswer(null); setScan(null); setQuestion('');
+      if (remaining.length) {
+        setSpaceId(remaining[0].id); setConfig(toDraft(remaining[0]));
+      } else {
+        setSpaceId(null); setConfig(null); setDocuments([]); setQueries([]);
+      }
+    } catch (reason) { setError(reason.message); }
+    finally { setBusy(''); }
+  }
+
   async function ask(event) {
     event.preventDefault();
     const model = config?.answer_model || models[0]?.name;
@@ -167,7 +187,7 @@ export default function RagWorkspace({ models, status }) {
       <aside className="rag-space-rail"><div className="rag-space-rail-heading"><div><span className="eyebrow">YOUR KNOWLEDGE</span><h3>RAG systems</h3></div><button className="small-icon-button" onClick={createSpace} disabled={Boolean(busy)} title="Create a RAG system" aria-label="Create a RAG system"><Plus size={17} /></button></div><button className="feature-primary new-rag-button" onClick={createSpace} disabled={Boolean(busy)}><Plus size={15} /> New RAG system</button><div className="rag-space-list">{spaces.map((space) => <button key={space.id} className={`rag-space-item ${space.id === spaceId ? 'selected' : ''}`} onClick={() => chooseSpace(space)}><BookOpen size={15} /><span><strong>{space.name}</strong><small>{space.description || 'Document knowledge base'}</small></span><ChevronDown size={14} /></button>)}</div><p className="rag-rail-note">Documents, settings, and question history are isolated per system.</p></aside>
 
       <div className="rag-workspace-main">{!activeSpace || !config ? <div className="feature-empty">Create a RAG system to begin.</div> : <>
-        <section className="feature-panel rag-settings-panel"><button type="button" className="rag-settings-toggle" onClick={() => setSettingsOpen((open) => !open)} aria-expanded={settingsOpen}><span className="panel-icon"><Settings2 size={17} /></span><span className="rag-settings-title"><strong>{activeSpace.name}</strong><small>{activeSpace.description || 'RAG configuration'}{dirty ? ' · unsaved changes' : ''}</small></span><span className="settings-toggle-label">{settingsOpen ? 'Hide settings' : 'Edit settings'}</span><ChevronDown size={16} className={settingsOpen ? 'chevron-up' : ''} /></button>
+        <section className="feature-panel rag-settings-panel"><div className="rag-settings-head"><button type="button" className="rag-settings-toggle" onClick={() => setSettingsOpen((open) => !open)} aria-expanded={settingsOpen}><span className="panel-icon"><Settings2 size={17} /></span><span className="rag-settings-title"><strong>{activeSpace.name}</strong><small>{activeSpace.description || 'RAG configuration'}{dirty ? ' · unsaved changes' : ''}</small></span><span className="settings-toggle-label">{settingsOpen ? 'Hide settings' : 'Edit settings'}</span><ChevronDown size={16} className={settingsOpen ? 'chevron-up' : ''} /></button><button type="button" className="rag-delete-button" onClick={deleteSpace} disabled={Boolean(busy)} aria-label={`Delete ${activeSpace.name}`}><Trash2 size={14} /><span>Delete</span></button></div>
           {settingsOpen && <form className="rag-config-form" onSubmit={saveConfig}><div className="rag-config-grid">
             <label>Workspace name<input value={config.name} onChange={(event) => changeConfig('name', event.target.value)} maxLength={80} required /></label>
             <label>Description<input value={config.description} onChange={(event) => changeConfig('description', event.target.value)} placeholder="What knowledge belongs here?" /></label>
