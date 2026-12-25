@@ -53,16 +53,16 @@ When a user switches models mid-conversation, the context builder adds a handoff
 
 ### 2.2 Ask questions over documents
 
-1. In the **RAG** tab, upload a PDF, TXT, or Markdown file, or paste text.
+1. In the **RAG** tab, select a saved RAG system or create a new one. Each named system isolates its own documents, query history, and retrieval/answer settings. Upload a PDF, TXT, or Markdown file, or paste text.
 2. For PDFs, `pypdf` extracts text page by page. Text documents are treated as a single page.
-3. Text is normalized and split into chunks of up to 1,200 characters with 180 characters of overlap. PDF page numbers travel with their chunks.
-4. The local Ollama embedding endpoint converts each chunk to a vector using `nomic-embed-text` by default. Embedding requests are batched in groups of up to 32 passages.
+3. Text is normalized and split using that RAG system's saved chunk size and overlap (defaults: 1,200 characters and 180 characters). PDF page numbers travel with their chunks.
+4. The local Ollama embedding endpoint converts each chunk to a vector using the saved embedding model (`nomic-embed-text` by default). Embedding requests are batched in groups of up to 32 passages.
 5. The chunk text, page, document metadata, and vector serialized as JSON are stored in SQLite.
-6. On a question, the backend embeds the question, computes cosine similarity against indexed vectors, and selects the top five passages.
-7. Those passages are labeled `[S1]` through `[S5]` and passed to the selected chat model with instructions to use only the evidence, cite claims, and say when evidence is insufficient.
+6. On a question, the backend embeds the question, computes cosine similarity only against that RAG system's vectors, applies its minimum-similarity threshold, and returns up to its configured top-k passages (default five).
+7. Those passages are labeled `[S1]` through `[Sk]` and passed to the configured or selected answer model with the saved system instructions.
 8. The UI displays the answer and expandable source excerpts with document names, PDF pages when available, and a similarity indicator. The question, answer, and sources are saved in RAG history.
 
-The similarity display is a ranking signal, not a calibrated probability that a passage is correct. The current retrieval path always selects the top five passages; it does not yet enforce a minimum relevance threshold.
+The similarity display is a ranking signal, not a calibrated probability that a passage is correct. Chunking settings apply to new ingestions; existing files are not automatically re-chunked. The embedding model cannot be changed while documents remain indexed, avoiding comparisons between vectors from different embedding spaces. A RAG system can be evaluated from the Evaluate tab against a reference answer, with an additional groundedness score and the retrieved evidence saved for review.
 
 ### 2.3 Review policy drift
 
@@ -74,14 +74,14 @@ This is a review queue, not a compliance determination. Similar text can be non-
 
 ### 2.4 Evaluate models fairly
 
-The **Evaluate** tab accepts a prompt, an ideal/reference answer, selected candidate models, and a judging strategy. Each candidate receives the same prompt. The judge scores correctness, relevance, completeness, and instruction-following from 1 to 5 and returns short reasoning. The overall score is the mean of those four dimensions.
+The **Evaluate** tab accepts a prompt, an ideal/reference answer, selected candidate models, and a judging strategy. In chat mode, each candidate receives the same prompt. In RAG mode, each candidate answers using the selected saved RAG system and the judge also sees the retrieved passages. The judge scores correctness, relevance, completeness, and instruction-following from 1 to 5; RAG mode adds a groundedness score for evidence support and citation use. The overall score is the mean of the applicable dimensions.
 
 Two judging strategies are available:
 
 - **Single independent judge:** One selected model scores all candidates. The selected judge is excluded from the candidate list to avoid self-scoring.
 - **Peer cross-judging:** Every selected model answers. Each answer is scored by every other selected model, never by its author. Per-dimension scores are averaged across the reviewers.
 
-Runs and per-model results are saved in SQLite. A failed model or malformed judge response is recorded as an error instead of silently appearing as a valid score. LLM-as-judge scores are useful for structured comparison, but they are subjective and should be calibrated against human ratings and task-specific tests before being used as a quality gate.
+Runs, per-model results, RAG workspace association, retrieved sources, and scores are saved in SQLite. A failed model or malformed judge response is recorded as an error instead of silently appearing as a valid score. LLM-as-judge scores are useful for structured comparison, but they are subjective and should be calibrated against human ratings and task-specific tests before being used as a quality gate.
 
 ### 2.5 Conversation tools
 
@@ -258,11 +258,12 @@ All application data is stored in `onemind/onemind.db`.
 | `messages` | User/assistant content, model name, parent conversation, creation time |
 | `runs` | Model used, reason/context payload, latency, token counts, provider error, timestamp |
 | `imports` | Import source ID mapped to an existing conversation for deduplication |
-| `rag_documents` | Document title, filename, creation time |
+| `rag_spaces` | Named RAG system and saved chunking, retrieval, embedding, answer-model, and prompt configuration |
+| `rag_documents` | Owning RAG system, document title, filename, creation time |
 | `rag_chunks` | Document ID, ordinal, page, chunk text, serialized embedding vector |
-| `rag_queries` | RAG question, selected model, answer, cited sources, latency, timestamp |
-| `eval_runs` | Prompt, reference answer, judge strategy, timestamp |
-| `eval_results` | Candidate answer, four dimension scores, overall score, judge reasoning, error |
+| `rag_queries` | RAG system, question, selected model, answer, cited sources, latency, timestamp |
+| `eval_runs` | Evaluation type (chat/RAG), RAG system when applicable, prompt, reference answer, judge strategy, timestamp |
+| `eval_results` | Candidate answer, dimension scores including groundedness, retrieved sources, overall score, judge reasoning, error |
 
 The database initializer creates missing tables and adds the instruction-following score column when opening a database from the previous schema. This is a lightweight startup migration, not a general migration framework.
 
@@ -282,12 +283,14 @@ FastAPI serves the production React shell at `/` and hashed Vite assets under `/
 | `POST` | `/api/convos/{id}/fork/{message_id}` | Fork the conversation at an answer |
 | `POST` | `/api/convos/{id}/switch-test` | Compare another model on past questions |
 | `GET` | `/api/rag/documents` | List indexed documents and chunk counts |
-| `POST` | `/api/rag/documents/upload` | Upload PDF, TXT, or Markdown (maximum 15 MB) |
-| `POST` | `/api/rag/documents/text` | Index pasted text |
-| `DELETE` | `/api/rag/documents/{id}` | Delete a document and its chunks |
+| `GET`, `POST` | `/api/rag/spaces` | List saved RAG systems or create one |
+| `PUT` | `/api/rag/spaces/{id}` | Edit RAG configuration |
+| `POST` | `/api/rag/documents/upload` | Upload PDF, TXT, or Markdown into a selected system (maximum 15 MB) |
+| `POST` | `/api/rag/documents/text` | Index pasted text into a selected system |
+| `DELETE` | `/api/rag/documents/{id}?space_id={id}` | Delete a selected system's document and chunks |
 | `GET` | `/api/rag/queries` | List recent RAG questions and citations |
-| `POST` | `/api/rag/ask` | Retrieve evidence and generate a cited answer |
-| `POST` | `/api/rag/scan?judge={name}` | Scan similar cross-document clauses for conflicts |
+| `POST` | `/api/rag/ask` | Retrieve evidence from a selected system and generate a cited answer |
+| `POST` | `/api/rag/scan?judge={name}&space_id={id}` | Scan similar clauses within one system for conflicts |
 | `POST`, `GET` | `/api/evaluations` | Run an evaluation or read saved evaluation history |
 | `POST` | `/api/import` | Import ChatGPT/Claude conversation export data |
 | `GET` | `/api/export` | Export conversation(s) as JSON or Markdown |
@@ -534,40 +537,37 @@ The finished payload is `[system message, recent history..., current user messag
 ### 19.5 Ingest a PDF, TXT, Markdown file, or pasted text
 
 ```text
-RagWorkspace.jsx file input or paste form
-      -> file path sends multipart FormData; pasted-text path sends JSON
+RagWorkspace.jsx selects/creates a named RAG system, then file/paste form
+      -> file path sends multipart FormData including space_id; pasted text sends JSON + space_id
       -> POST /api/rag/documents/upload or POST /api/rag/documents/text
       -> main.py validates extension and reads at most 15 MB + 1 byte
       -> PDF: pypdf extracts (page_number, text) per page; text file: UTF-8 decode
-      -> RagService.add_document calls split_pages
-      -> whitespace normalization + up-to-1,200-character chunks + 180-character overlap
+      -> RagService.add_document loads this workspace's saved configuration
+      -> split_pages uses configured chunk_size/chunk_overlap
       -> RagService._embed batches at most 32 chunk texts
-      -> OllamaProvider.embed calls POST {OLLAMA_URL}/api/embed
-                   model defaults to OLLAMA_EMBED_MODEL or nomic-embed-text
+      -> OllamaProvider.embed calls POST {OLLAMA_URL}/api/embed with workspace embedding_model
       -> response count and vector finiteness are checked
-      -> RagRepo inserts document metadata and each chunk + JSON-encoded vector
-      -> frontend refreshes GET /api/rag/documents and displays chunk count
+      -> RagRepo inserts document metadata scoped by rag_space_id and each chunk/vector
+      -> frontend refreshes GET /api/rag/documents?space_id=... and displays chunk count
 ```
 
-PDF page numbers are kept with chunks; pasted text and TXT/Markdown files currently use a null or single-page location. The title, original filename, and chunk count are shown in the knowledge library. Unsupported extensions return 415, files larger than 15 MB return 413, unreadable/empty text returns a client error, and embedding failures return 502. Removing a document deletes its chunks and metadata.
+`rag_spaces` stores the editable name, description, chunk size/overlap, top-k, minimum similarity, embedding model, default answer model, and system prompt. `General Knowledge` is seeded for existing installations; old unscoped documents are assigned to it by startup migration. PDF page numbers are kept with chunks; pasted text and TXT/Markdown files currently use a null or single-page location. Chunk setting edits apply to later uploads, not previously indexed chunks. An embedding model cannot be switched while documents remain indexed, because vectors from different embedding spaces must not be compared. Unsupported extensions return 415, files larger than 15 MB return 413, unreadable/empty text returns a client error, and embedding failures return 502.
 
 ### 19.6 Ask a question with RAG
 
 ```text
-RagWorkspace.jsx submits question + selected answer model
+RagWorkspace.jsx submits question + selected workspace + answer model
       -> POST /api/rag/ask
-      -> main.ask_rag resolves selected model row
-      -> RagService.ask validates question and confirms indexed chunks exist
-      -> local Ollama embeds the question
-      -> RagRepo.chunks loads chunk text, vectors, and document metadata
-      -> cosine similarity ranks the question vector against all chunk vectors
-      -> top five passages become evidence sources S1, S2, ...
-      -> prompt says: use supplied excerpts only, cite markers, treat excerpts as data,
-             and state when evidence is insufficient
+      -> main.ask_rag loads workspace config and resolves configured/selected model row
+      -> RagService.ask validates question and confirms that workspace has indexed chunks
+      -> local Ollama embeds the question using that workspace's embedding_model
+      -> RagRepo.chunks loads only that workspace's text, vectors, and metadata
+      -> cosine similarity ranks chunks; min_similarity filters; top_k limits results
+      -> configured system_prompt and passages S1, S2, ... form grounded answer context
       -> Gateway.chat calls the selected answer model
-      -> RagRepo.save_query stores question, model, answer, cited sources, latency
+      -> RagRepo.save_query stores rag_space_id, question, model, answer, sources, latency
       -> API returns answer + source titles, filenames, pages, text, similarity values
-      -> React Markdown-renders answer and displays expandable citation cards
+      -> React renders answer and expandable citations in the selected workspace
 ```
 
 Cosine similarity is computed directly in Python as:
@@ -576,15 +576,15 @@ Cosine similarity is computed directly in Python as:
 similarity(a, b) = dot(a, b) / (sqrt(dot(a, a)) * sqrt(dot(b, b)))
 ```
 
-This is exact ranking over every stored chunk, not approximate-nearest-neighbor search. The displayed similarity is not a probability. The retriever always supplies its top five results even when the best match is weak; it does not yet abstain based on a calibrated minimum score. Citation markers are requested in the prompt but the backend does not currently verify that every marker exists or supports the associated claim.
+This is exact ranking over every chunk in the selected workspace, not approximate-nearest-neighbor search. The displayed similarity is not a probability. Each workspace configures top-k and a minimum similarity threshold; if no passage meets the threshold, the model receives no evidence and the saved system prompt instructs it to disclose insufficient evidence. Citation markers are requested in the prompt but the backend does not currently verify that every marker exists or supports the associated claim.
 
 ### 19.7 Scan policy documents for drift
 
 ```text
-RagWorkspace.jsx Scan for conflicts
-      -> POST /api/rag/scan?judge={registered_model_name}
+RagWorkspace.jsx Scan for conflicts in selected RAG system
+      -> POST /api/rag/scan?judge={registered_model_name}&space_id={id}
       -> route resolves the judge model row
-      -> RagService.scan_conflicts loads indexed chunks
+      -> RagService.scan_conflicts loads only the selected workspace's chunks
       -> keep most recent 240 chunks
       -> build only cross-document pairs with cosine similarity >= 0.55
       -> sort candidate pairs by similarity; ask the judge to inspect at most eight
@@ -599,21 +599,23 @@ The scanner is deliberately a candidate-generation plus classification workflow.
 ### 19.8 Evaluate models with a fixed judge or rotating peers
 
 ```text
-EvaluationWorkspace.jsx collects prompt, reference, candidates, strategy
+EvaluationWorkspace.jsx collects mode, prompt, reference, candidates, strategy
       -> POST /api/evaluations
       -> main.evaluate_models resolves the candidate/judge rows
-      -> EvaluationService creates one eval_runs record
-      -> each candidate receives the exact same user prompt
-      -> for each candidate, build a judge prompt with task + reference + candidate answer
+      -> chat mode: candidate receives prompt directly
+         RAG mode: candidate runs against selected RAG workspace; sources are retained
+      -> EvaluationService creates eval_runs record with type and optional rag_space_id
+      -> for each candidate, judge sees task + reference + candidate answer
+         plus retrieved evidence in RAG mode
       -> single mode: one different judge scores it
              peer mode: each other selected model scores it; the author is excluded
-      -> parse and validate four scores from 1 through 5
-      -> average judge scores per dimension; average dimensions for overall score
-      -> save answer, scores, reasoning, and errors to eval_results
+      -> validate four 1-5 scores for chat or five for RAG (adds groundedness)
+      -> average reviewer scores per dimension; average dimensions for overall score
+      -> save answer, scores, RAG sources, reasoning, and errors to eval_results
       -> return result cards; GET /api/evaluations loads saved history later
 ```
 
-The dimensions are correctness, relevance, completeness, and instruction-following. In peer mode, if three models are selected, each answer receives two independent model ratings; per-dimension values are averaged. A candidate failure or malformed judge JSON is recorded as an error for that candidate instead of presenting a fabricated score. The current service processes calls sequentially, so peer mode costs more time and tokens as the number of models grows.
+The dimensions are correctness, relevance, completeness, and instruction-following; RAG mode also scores groundedness against retrieved passages and citation use. Each run stores its chat/RAG type and workspace ID, and each RAG candidate result stores its retrieved source passages. In peer mode, if three models are selected, each answer receives two independent model ratings; per-dimension values are averaged. A candidate failure or malformed judge JSON is recorded as an error for that candidate instead of presenting a fabricated score. The current service processes calls sequentially, so peer mode costs more time and tokens as the number of models grows.
 
 ### 19.9 Conversation utility workflows
 
@@ -745,7 +747,7 @@ When explaining a feature in an interview, state the user problem, trace one req
 | Document ingest | `RagWorkspace.jsx` upload/paste | `POST /api/rag/documents/...` | `PdfReader`, `RagService.add_document` | `rag_documents`, `rag_chunks` |
 | Cited RAG answer | `RagWorkspace.jsx` `ask` | `POST /api/rag/ask` | `RagService.ask`, `OllamaProvider.embed`, `Gateway` | `rag_queries` |
 | Policy drift scan | `RagWorkspace.jsx` `scanPolicies` | `POST /api/rag/scan` | `RagService.scan_conflicts`, judge provider | No scan-history table yet |
-| Model evaluation | `EvaluationWorkspace.jsx` `runEvaluation` | `POST /api/evaluations` | `EvaluationService.run` | `eval_runs`, `eval_results` |
+| Model/RAG evaluation | `EvaluationWorkspace.jsx` `runEvaluation` | `POST /api/evaluations` | `EvaluationService.run` / `run_rag` | `eval_runs`, `eval_results`, sources |
 | Switch Test | `App.jsx` `runSwitchTest` | `POST /api/convos/{id}/switch-test` | `SwitchTest.run` | Returned to UI, not separately persisted |
 | Fork | Assistant message action | `POST /api/convos/{cid}/fork/{mid}` | `ChatService.fork` | New `convos` and copied `messages` |
 | Import | `App.jsx` `importHistory` | `POST /api/import` | `Importer`, `ChatGPTParser`, `ClaudeParser` | `imports`, `convos`, `messages` |
